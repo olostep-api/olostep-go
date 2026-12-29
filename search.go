@@ -55,6 +55,10 @@ type SearchParams struct {
 	ZeroDataRetention *bool `json:"zero_data_retention,omitempty"`
 	// Category selects a web, people, or companies search. Nil is a web search.
 	Category *SearchCategory `json:"category,omitempty"`
+	// Metadata attaches key-value metadata to the search.
+	Metadata *MetadataUpdate `json:"metadata,omitempty"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
 }
 
 // CreateSearch runs a web search, or a people or companies search with a
@@ -64,7 +68,11 @@ func (c *Client) CreateSearch(ctx context.Context, p SearchParams) (*APIResponse
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + searchesCollection, body: p, required: searchFields})
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + searchesCollection, body: p, headers: headers, required: searchFields})
 }
 
 // GetSearch reads a web search by its ID. For a people or companies
@@ -86,6 +94,9 @@ func (p SearchParams) validate() error {
 	}
 	if p.ZeroDataRetention != nil && *p.ZeroDataRetention && (p.Storage != nil || p.ScrapeOptions != nil) {
 		return invalid("zero_data_retention cannot be combined with storage or scrape_options")
+	}
+	if err := p.Metadata.validate(false); err != nil {
+		return err
 	}
 	return p.validateQuery()
 }

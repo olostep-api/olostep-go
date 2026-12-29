@@ -259,7 +259,11 @@ type CrawlPagesPage struct {
 	PagesCount *json.Number `json:"pages_count"`
 	// Pages are the finished pages of this page of results.
 	Pages []CrawlPage `json:"pages"`
-	// Metadata lists external and failed URLs, as raw JSON.
+	// ExternalURLs lists external URLs found across the crawl.
+	ExternalURLs []string `json:"external_urls"`
+	// FailedURLs lists URLs that failed to scrape across the crawl.
+	FailedURLs []string `json:"failed_urls"`
+	// Metadata lists external and failed URLs, as raw JSON (deprecated by the API).
 	Metadata json.RawMessage `json:"metadata"`
 	// Cursor reads the next page. Nil means that this is the last page.
 	Cursor *json.Number `json:"cursor"`
