@@ -20,10 +20,12 @@ type Storage struct {
 	ExpiresIn string `json:"expires_in,omitempty"`
 }
 
-// Parser selects a parser by its ID.
+// Parser selects a parser by its ID or enables automatic parser selection.
 type Parser struct {
 	// ID is the parser ID.
-	ID string `json:"id"`
+	ID string `json:"id,omitempty"`
+	// Auto selects a built-in parser matching the URL when ID is omitted.
+	Auto *bool `json:"auto,omitempty"`
 }
 
 // LLMExtract asks for structured data, described by a JSON schema or a prompt.
@@ -138,6 +140,10 @@ type ScrapeParams struct {
 	// Storage sets how long the API keeps the result, such as "30d". It
 	// follows the Olostep API reference; the OpenAPI contract does not list it.
 	Storage *Storage `json:"storage,omitempty"`
+	// Metadata attaches key-value metadata to the scrape.
+	Metadata *MetadataUpdate `json:"metadata,omitempty"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
 }
 
 // CustomID is your identifier for a batch item in a request. The API
@@ -214,6 +220,14 @@ type BatchInputItem struct {
 	URL string `json:"url"`
 	// Metadata are your key-value pairs for the item.
 	Metadata map[string]string `json:"metadata,omitempty"`
+	// ScreenSize is a JSON object with the browser screen settings for this item.
+	ScreenSize json.RawMessage `json:"screen_size,omitempty"`
+	// Country is the two-letter ISO 3166-1 country code for this item.
+	Country string `json:"country,omitempty"`
+	// State is the optional state or region name for this item.
+	State string `json:"state,omitempty"`
+	// City is the optional city name for this item.
+	City string `json:"city,omitempty"`
 }
 
 // Batch webhook events.
@@ -222,15 +236,30 @@ const (
 	WebhookBatchProgress  = "batch.progress"
 )
 
-// Webhook is the webhook of a batch. With nil Events, it is sent as the URL
-// string. With Events, also an empty list, it is sent as an object with
-// "url" and "events".
+// Crawl webhook events.
+const (
+	WebhookCrawlCompleted = "crawl.completed"
+)
+
+// Webhook is the webhook of a batch. With Disabled true it is sent as false.
+// With ID set it is sent as {"id": ...}. Otherwise, with nil Events it is sent
+// as the URL string, and with non-nil Events as {"url": ..., "events": ...}.
 type Webhook struct {
 	// URL receives the webhook calls: an absolute http or https URL.
 	URL string
 	// Events are the events to send, such as WebhookBatchCompleted.
 	Events []string
+	// ID references a team webhook subscription (webhook_...).
+	ID string
+	// Disabled suppresses webhook delivery when true (serialized as false).
+	Disabled bool
 }
+
+// WebhookByID references an existing webhook subscription by ID.
+func WebhookByID(id string) *Webhook { return &Webhook{ID: id} }
+
+// DisableWebhook suppresses webhook delivery for this batch (sent as false).
+func DisableWebhook() *Webhook { return &Webhook{Disabled: true} }
 
 // webhookObject is the object form of a batch webhook.
 type webhookObject struct {
@@ -238,29 +267,190 @@ type webhookObject struct {
 	Events []string `json:"events"`
 }
 
-// MarshalJSON writes the URL string, or an object when Events is not nil.
+// webhookIDObject is the subscription-ID form of a webhook.
+type webhookIDObject struct {
+	ID string `json:"id"`
+}
+
+// MarshalJSON writes false, {"id": ...}, the URL string, or {"url", "events"}.
 func (w Webhook) MarshalJSON() ([]byte, error) {
+	if w.Disabled {
+		return []byte("false"), nil
+	}
+	if w.ID != "" {
+		return json.Marshal(webhookIDObject{ID: w.ID})
+	}
 	if w.Events == nil {
 		return json.Marshal(w.URL)
 	}
-	return json.Marshal(webhookObject(w))
+	return json.Marshal(webhookObject{URL: w.URL, Events: w.Events})
 }
 
-// UnmarshalJSON reads a URL string or an object with "url" and "events".
+// UnmarshalJSON reads null, false, a URL string, {"id": ...}, or {"url", "events"}.
 func (w *Webhook) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*w = Webhook{}
+		return nil
+	}
+	var flag bool
+	if err := json.Unmarshal(trimmed, &flag); err == nil {
+		if flag {
+			return errors.New("webhook boolean must be false")
+		}
+		*w = Webhook{Disabled: true}
+		return nil
+	}
 	var address string
-	if err := json.Unmarshal(data, &address); err == nil {
+	if err := json.Unmarshal(trimmed, &address); err == nil {
 		*w = Webhook{URL: address}
 		return nil
 	}
-	var object webhookObject
-	if err := json.Unmarshal(data, &object); err != nil {
+	var object struct {
+		ID     string   `json:"id"`
+		URL    string   `json:"url"`
+		Events []string `json:"events"`
+	}
+	if err := json.Unmarshal(trimmed, &object); err != nil {
 		return err
+	}
+	if object.ID != "" {
+		*w = Webhook{ID: object.ID}
+		return nil
 	}
 	if object.Events == nil {
 		object.Events = []string{}
 	}
-	*w = Webhook(object)
+	*w = Webhook{URL: object.URL, Events: object.Events}
+	return nil
+}
+
+// CrawlWebhook models the expanded 7-branch webhook union on CreateCrawl.
+type CrawlWebhook struct {
+	mode     string
+	url      string
+	endpoint string
+	id       string
+	events   []string
+}
+
+const (
+	crawlWebhookModeURL      = "url"
+	crawlWebhookModeEndpoint = "endpoint"
+	crawlWebhookModeID       = "id"
+	crawlWebhookModeEvents   = "events"
+	crawlWebhookModeDisabled = "disabled"
+	crawlWebhookModeDefault  = "default"
+	crawlWebhookModeNull     = "null"
+)
+
+// CrawlWebhookURL sends a webhook URL string.
+func CrawlWebhookURL(address string) *CrawlWebhook {
+	return &CrawlWebhook{mode: crawlWebhookModeURL, url: address}
+}
+
+// CrawlWebhookEndpoint sends {"endpoint": address}.
+func CrawlWebhookEndpoint(endpoint string) *CrawlWebhook {
+	return &CrawlWebhook{mode: crawlWebhookModeEndpoint, endpoint: endpoint}
+}
+
+// CrawlWebhookByID sends {"id": id}.
+func CrawlWebhookByID(id string) *CrawlWebhook {
+	return &CrawlWebhook{mode: crawlWebhookModeID, id: id}
+}
+
+// CrawlWebhookWithEvents sends {"url": address, "events": events}.
+func CrawlWebhookWithEvents(address string, events ...string) *CrawlWebhook {
+	copied := make([]string, len(events))
+	copy(copied, events)
+	return &CrawlWebhook{mode: crawlWebhookModeEvents, url: address, events: copied}
+}
+
+// DisableCrawlWebhook suppresses webhook delivery by sending false.
+func DisableCrawlWebhook() *CrawlWebhook {
+	return &CrawlWebhook{mode: crawlWebhookModeDisabled}
+}
+
+// DefaultCrawlWebhook sends "" to use team defaults.
+func DefaultCrawlWebhook() *CrawlWebhook {
+	return &CrawlWebhook{mode: crawlWebhookModeDefault}
+}
+
+// NullCrawlWebhook sends null to use team defaults.
+func NullCrawlWebhook() *CrawlWebhook {
+	return &CrawlWebhook{mode: crawlWebhookModeNull}
+}
+
+// MarshalJSON encodes the selected crawl webhook union branch.
+func (w CrawlWebhook) MarshalJSON() ([]byte, error) {
+	switch w.mode {
+	case crawlWebhookModeURL:
+		return json.Marshal(w.url)
+	case crawlWebhookModeEndpoint:
+		return json.Marshal(struct {
+			Endpoint string `json:"endpoint"`
+		}{Endpoint: w.endpoint})
+	case crawlWebhookModeID:
+		return json.Marshal(webhookIDObject{ID: w.id})
+	case crawlWebhookModeEvents:
+		events := w.events
+		if events == nil {
+			events = []string{}
+		}
+		return json.Marshal(webhookObject{URL: w.url, Events: events})
+	case crawlWebhookModeDisabled:
+		return []byte("false"), nil
+	case crawlWebhookModeDefault:
+		return []byte(`""`), nil
+	case crawlWebhookModeNull:
+		return []byte("null"), nil
+	default:
+		return nil, errors.New("use a CrawlWebhook constructor")
+	}
+}
+
+// UnmarshalJSON decodes any of the 7 crawl webhook union branches.
+func (w *CrawlWebhook) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*w = *NullCrawlWebhook()
+		return nil
+	}
+	var flag bool
+	if err := json.Unmarshal(trimmed, &flag); err == nil {
+		if flag {
+			return errors.New("crawl webhook boolean must be false")
+		}
+		*w = *DisableCrawlWebhook()
+		return nil
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err == nil {
+		if text == "" {
+			*w = *DefaultCrawlWebhook()
+		} else {
+			*w = *CrawlWebhookURL(text)
+		}
+		return nil
+	}
+	var object struct {
+		ID       string   `json:"id"`
+		Endpoint string   `json:"endpoint"`
+		URL      string   `json:"url"`
+		Events   []string `json:"events"`
+	}
+	if err := json.Unmarshal(trimmed, &object); err != nil {
+		return err
+	}
+	if object.ID != "" {
+		*w = *CrawlWebhookByID(object.ID)
+		return nil
+	}
+	if object.Endpoint != "" {
+		*w = *CrawlWebhookEndpoint(object.Endpoint)
+		return nil
+	}
+	*w = *CrawlWebhookWithEvents(object.URL, object.Events...)
 	return nil
 }
 
@@ -282,6 +472,11 @@ type BatchParams struct {
 	// contract allows an ExpiresIn from "1d" to "365d". Nil leaves the API
 	// default, "7d".
 	Storage *Storage `json:"storage,omitempty"`
+	// CompletionWindow sets how long the batch may run ("10m", "30m", "45m",
+	// or "1h" through "16h").
+	CompletionWindow string `json:"completion_window,omitempty"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
 }
 
 // BatchUpdateParams are the inputs of UpdateBatch. An empty-string value
@@ -290,6 +485,8 @@ type BatchParams struct {
 type BatchUpdateParams struct {
 	// Metadata are the keys to set or, with an empty value, to delete.
 	Metadata map[string]string `json:"metadata"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
 }
 
 // CrawlParams are the inputs of CreateCrawl.
@@ -315,7 +512,13 @@ type CrawlParams struct {
 	TopN *int64 `json:"top_n,omitempty"`
 	// Webhook is a URL that the API calls when the crawl ends: an absolute
 	// http or https URL, sent exactly as given. Empty sends no webhook.
+	// Use WebhookConfig for the expanded webhook union (object, ID, false, null).
 	Webhook string `json:"webhook,omitempty"`
+	// WebhookConfig sets the expanded webhook union on the "webhook" JSON field.
+	// Cannot be combined with a non-empty Webhook string.
+	WebhookConfig *CrawlWebhook `json:"-"`
+	// WebhookURL is the legacy webhook_url alias (ignored when webhook is set).
+	WebhookURL string `json:"webhook_url,omitempty"`
 	// Timeout ends the crawl after this many seconds, from 1 to 2^53-1,
 	// with the pages finished by then.
 	Timeout *int64 `json:"timeout,omitempty"`
@@ -326,6 +529,58 @@ type CrawlParams struct {
 	// Storage sets how long the API keeps the results. It follows the
 	// Olostep API reference; the OpenAPI contract does not list it.
 	Storage *Storage `json:"storage,omitempty"`
+	// Metadata attaches key-value metadata to the crawl.
+	Metadata *MetadataUpdate `json:"metadata,omitempty"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
+}
+
+// MarshalJSON encodes CrawlParams, emitting WebhookConfig on the "webhook" key
+// when set while keeping the plain string Webhook field backwards-compatible.
+func (p CrawlParams) MarshalJSON() ([]byte, error) {
+	type crawlParams CrawlParams
+	if p.WebhookConfig == nil {
+		return json.Marshal(crawlParams(p))
+	}
+	wire := struct {
+		crawlParams
+		Webhook *CrawlWebhook `json:"webhook"`
+	}{
+		crawlParams: crawlParams(p),
+		Webhook:     p.WebhookConfig,
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes CrawlParams, routing a non-empty string "webhook" into
+// Webhook and any other webhook union branch into WebhookConfig while keeping
+// preset fields on p when omitted from data.
+func (p *CrawlParams) UnmarshalJSON(data []byte) error {
+	type crawlParams CrawlParams
+	wire := struct {
+		crawlParams
+		Webhook json.RawMessage `json:"webhook"`
+	}{crawlParams: crawlParams(*p)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*p = CrawlParams(wire.crawlParams)
+	if len(wire.Webhook) == 0 {
+		return nil
+	}
+	p.Webhook = ""
+	p.WebhookConfig = nil
+	var urlText string
+	if err := json.Unmarshal(wire.Webhook, &urlText); err == nil && urlText != "" {
+		p.Webhook = urlText
+		return nil
+	}
+	var hook CrawlWebhook
+	if err := json.Unmarshal(wire.Webhook, &hook); err != nil {
+		return err
+	}
+	p.WebhookConfig = &hook
+	return nil
 }
 
 // MapParams are the inputs of CreateMap.
@@ -347,6 +602,10 @@ type MapParams struct {
 	// Storage sets how long the API keeps the result. It follows the Olostep
 	// API reference; the OpenAPI contract does not list it.
 	Storage *Storage `json:"storage,omitempty"`
+	// Metadata attaches key-value metadata to the map.
+	Metadata *MetadataUpdate `json:"metadata,omitempty"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
 }
 
 // AnswerParams are the inputs of CreateAnswer.
@@ -359,6 +618,10 @@ type AnswerParams struct {
 	// Storage sets how long the API keeps the result. It follows the Olostep
 	// API reference; the OpenAPI contract does not list it.
 	Storage *Storage `json:"storage,omitempty"`
+	// Metadata attaches key-value metadata to the answer.
+	Metadata *MetadataUpdate `json:"metadata,omitempty"`
+	// IdempotencyKey sends an Idempotency-Key request header when non-empty.
+	IdempotencyKey string `json:"-"`
 }
 
 // BatchItemsParams are the query parameters of ListBatchItems.

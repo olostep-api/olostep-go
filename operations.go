@@ -71,12 +71,110 @@ var (
 	searchFields = []field{{"id", kindString}, {"created", kindNumber}, {"query", kindString}}
 )
 
+// Header names used by typed operations.
+const (
+	headerIdempotencyKey = "Idempotency-Key"
+	webhookIDPrefix      = "webhook_"
+)
+
+// validCompletionWindows lists the completion_window values accepted by POST /v1/batches.
+var validCompletionWindows = map[string]bool{
+	"10m": true, "30m": true, "45m": true,
+	"1h": true, "2h": true, "3h": true, "4h": true,
+	"5h": true, "6h": true, "7h": true, "8h": true,
+	"9h": true, "10h": true, "11h": true, "12h": true,
+	"13h": true, "14h": true, "15h": true, "16h": true,
+}
+
+func idempotencyHeaders(key string) (http.Header, error) {
+	if key == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(key) == "" {
+		return nil, invalid("idempotency_key must not be blank")
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] == 0x7f {
+			return nil, invalid("idempotency_key must not contain control characters")
+		}
+	}
+	return http.Header{headerIdempotencyKey: {key}}, nil
+}
+
+func checkWebhookID(id string) error {
+	if !strings.HasPrefix(id, webhookIDPrefix) || len(id) <= len(webhookIDPrefix) {
+		return invalid("webhook id must start with \"webhook_\" followed by letters, digits, '_' or '-'")
+	}
+	for i := len(webhookIDPrefix); i < len(id); i++ {
+		c := id[i]
+		ok := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return invalid("webhook id must start with \"webhook_\" followed by letters, digits, '_' or '-'")
+		}
+	}
+	return nil
+}
+
+func (w *Webhook) validate() error {
+	if w == nil {
+		return nil
+	}
+	if w.Disabled {
+		if w.ID != "" || w.URL != "" || w.Events != nil {
+			return invalid("disabled webhook cannot be combined with url, events, or id")
+		}
+		return nil
+	}
+	if w.ID != "" {
+		if w.URL != "" || w.Events != nil {
+			return invalid("webhook id cannot be combined with url or events")
+		}
+		return checkWebhookID(w.ID)
+	}
+	return checkURL("webhook url", w.URL)
+}
+
+func (w *CrawlWebhook) validate() error {
+	if w == nil {
+		return nil
+	}
+	switch w.mode {
+	case crawlWebhookModeURL:
+		return checkURL("webhook", w.url)
+	case crawlWebhookModeEndpoint:
+		return checkURL("webhook.endpoint", w.endpoint)
+	case crawlWebhookModeID:
+		return checkWebhookID(w.id)
+	case crawlWebhookModeEvents:
+		if err := checkURL("webhook.url", w.url); err != nil {
+			return err
+		}
+		if len(w.events) > 1 {
+			return invalid("crawl webhook events can have at most 1 item")
+		}
+		for _, event := range w.events {
+			if event != WebhookCrawlCompleted {
+				return invalid(fmt.Sprintf("crawl webhook event must be %q", WebhookCrawlCompleted))
+			}
+		}
+		return nil
+	case crawlWebhookModeDisabled, crawlWebhookModeDefault, crawlWebhookModeNull:
+		return nil
+	default:
+		return invalid("use a CrawlWebhook constructor")
+	}
+}
+
 // CreateScrape scrapes one URL.
 func (c *Client) CreateScrape(ctx context.Context, p ScrapeParams) (*APIResponse[Resource], error) {
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + scrapesCollection, body: p, required: scrapeFields})
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + scrapesCollection, body: p, headers: headers, required: scrapeFields})
 }
 
 func (p ScrapeParams) validate() error {
@@ -95,7 +193,10 @@ func (p ScrapeParams) validate() error {
 	if err := checkJSONKind("screenshot", p.Screenshot, true); err != nil {
 		return err
 	}
-	return checkJSONKind("screen_size", p.ScreenSize, false)
+	if err := checkJSONKind("screen_size", p.ScreenSize, false); err != nil {
+		return err
+	}
+	return p.Metadata.validate(false)
 }
 
 // checkActions requires each action to be a JSON object with a string
@@ -147,7 +248,11 @@ func (c *Client) CreateBatch(ctx context.Context, p BatchParams) (*APIResponse[R
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + batchesCollection, body: p, required: batchFields})
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + batchesCollection, body: p, headers: headers, required: batchFields})
 }
 
 func (p BatchParams) validate() error {
@@ -159,13 +264,14 @@ func (p BatchParams) validate() error {
 			return err
 		}
 	}
-	if p.Webhook != nil {
-		if err := checkURL("webhook url", p.Webhook.URL); err != nil {
-			return err
-		}
+	if err := p.Webhook.validate(); err != nil {
+		return err
 	}
 	if err := checkCountry(p.Country); err != nil {
 		return err
+	}
+	if p.CompletionWindow != "" && !validCompletionWindows[p.CompletionWindow] {
+		return invalid("completion_window must be \"10m\", \"30m\", \"45m\", or \"1h\" through \"16h\"")
 	}
 	return checkMetadata(p.Metadata)
 }
@@ -175,6 +281,12 @@ func (item BatchInputItem) validate() error {
 		return err
 	}
 	if err := item.CustomID.validate(); err != nil {
+		return err
+	}
+	if err := checkCountry(item.Country); err != nil {
+		return err
+	}
+	if err := checkJSONKind("screen_size", item.ScreenSize, false); err != nil {
 		return err
 	}
 	return checkMetadata(item.Metadata)
@@ -193,11 +305,15 @@ func (c *Client) UpdateBatch(ctx context.Context, id string, p BatchUpdateParams
 	if err := checkMetadata(p.Metadata); err != nil {
 		return nil, err
 	}
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
 	path, err := resourcePath(batchesCollection, id)
 	if err != nil {
 		return nil, err
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPatch, path: path, body: p, required: batchFields})
+	return request[Resource](ctx, c, call{method: http.MethodPatch, path: path, body: p, headers: headers, required: batchFields})
 }
 
 // CancelBatch cancels the queued items of a batch. Items that are already
@@ -248,15 +364,30 @@ func (c *Client) CreateCrawl(ctx context.Context, p CrawlParams) (*APIResponse[R
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + crawlsCollection, body: p, required: crawlFields})
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + crawlsCollection, body: p, headers: headers, required: crawlFields})
 }
 
 func (p CrawlParams) validate() error {
 	if err := checkURL("start_url", p.StartURL); err != nil {
 		return err
 	}
+	if p.Webhook != "" && p.WebhookConfig != nil {
+		return invalid("webhook and webhook_config cannot both be set")
+	}
 	if p.Webhook != "" {
 		if err := checkURL("webhook", p.Webhook); err != nil {
+			return err
+		}
+	}
+	if err := p.WebhookConfig.validate(); err != nil {
+		return err
+	}
+	if p.WebhookURL != "" {
+		if err := checkURL("webhook_url", p.WebhookURL); err != nil {
 			return err
 		}
 	}
@@ -269,7 +400,7 @@ func (p CrawlParams) validate() error {
 			return err
 		}
 	}
-	return nil
+	return p.Metadata.validate(false)
 }
 
 // GetCrawl reads a crawl by its ID.
@@ -309,7 +440,14 @@ func (c *Client) CreateMap(ctx context.Context, p MapParams) (*APIResponse[Resou
 	if err := checkRange("top_n", p.TopN, 1, maxSafeInteger); err != nil {
 		return nil, err
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + mapsCollection, body: p, required: mapFields})
+	if err := p.Metadata.validate(false); err != nil {
+		return nil, err
+	}
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + mapsCollection, body: p, headers: headers, required: mapFields})
 }
 
 // GetMap reads a map by its ID.
@@ -322,7 +460,14 @@ func (c *Client) CreateAnswer(ctx context.Context, p AnswerParams) (*APIResponse
 	if p.Task == "" {
 		return nil, invalid("task is required")
 	}
-	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + answersCollection, body: p, required: answerFields})
+	if err := p.Metadata.validate(false); err != nil {
+		return nil, err
+	}
+	headers, err := idempotencyHeaders(p.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	return request[Resource](ctx, c, call{method: http.MethodPost, path: apiPrefix + answersCollection, body: p, headers: headers, required: answerFields})
 }
 
 // GetAnswer reads an answer by its ID.
